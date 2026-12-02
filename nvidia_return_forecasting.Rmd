@@ -1,0 +1,833 @@
+---
+output:
+  word_document: default
+  html_document: default
+---
+
+# Load thư viện
+
+```{r}
+install.packages("quantmod")
+install.packages("forecast")
+install.packages("tseries")
+install.packages("xts")
+install.packages("zoo")
+install.packages("readr")
+install.packages("FinTS")
+install.packages("vars")
+install.packages("rugarch")
+```
+
+
+```{r}
+library(quantmod)
+library(forecast)
+library(tseries)
+library(xts)
+library(zoo)
+library(readr)
+library(FinTS)
+library(vars)
+library(rugarch)
+library(ggplot2)
+```
+
+# Chuẩn bị dữ liệu
+
+```{r}
+time = "2020-01-01"
+time2 = "2026-11-15"
+
+# Tai du lieu NVIDIA
+getSymbols("NVDA",
+           src = "yahoo",
+           from = time,
+           to = time2)
+
+# Lay gia dong cua da dieu chinh
+nvda_price <- Ad(NVDA)
+
+# Tai du lieu S&P 500
+getSymbols("^GSPC",
+           src = "yahoo",
+           from = time,
+           to = time2)
+
+# Lay gia dong cua da dieu chinh
+market_price <- Ad(GSPC)
+
+# Tai du lieu Interest Rate
+getSymbols("DGS10",
+           src = "FRED",
+           from = time,
+           to = time2)
+
+# Tai du lieu Policy Rate
+getSymbols("FEDFUNDS",
+           src = "FRED",
+           from = time,
+           to = time2)
+
+# Tai du lieu Inflation
+getSymbols("CPIAUCSL",
+           src = "FRED",
+           from = time,
+           to = time2)
+
+# Tai du lieu Exchange Rate
+getSymbols("DEXUSEU",
+           src = "FRED",
+           from = time,
+           to = time2)
+```
+
+# Tiền xử lý
+
+```{r}
+# Monthly stock prices: lay gia cuoi thang
+NVDA_monthly <- to.monthly(
+  nvda_price,
+  indexAt = "lastof",
+  OHLC = FALSE
+)
+
+SP500_monthly <- to.monthly(
+  market_price,
+  indexAt = "lastof",
+  OHLC = FALSE
+)
+
+# Tinh log return NVIDIA và market price
+NVDA_return <- diff(log(NVDA_monthly))
+SP500_return <- diff(log(SP500_monthly))
+
+# Monthly average macro variables
+DGS10_monthly <- apply.monthly(
+  DGS10,
+  FUN = colMeans,
+  na.rm = TRUE
+)
+
+DEXUSEU_monthly <- apply.monthly(
+  DEXUSEU,
+  FUN = colMeans,
+  na.rm = TRUE
+)
+```
+
+```{r}
+# Ham chuan hoa index ve Year-Month
+align_month <- function(x) {
+  index(x) <- as.yearmon(index(x))
+  x
+}
+
+# Chuan hoa index
+NVDA_return <- align_month(NVDA_return)
+SP500_return <- align_month(SP500_return)
+DGS10_monthly <- align_month(DGS10_monthly)
+FEDFUNDS <- align_month(FEDFUNDS)
+CPIAUCSL <- align_month(CPIAUCSL)
+DEXUSEU_monthly <- align_month(DEXUSEU_monthly)
+
+# Dat ten column
+colnames(NVDA_return) <- "NVDA_return"
+colnames(SP500_return) <- "SP500_return"
+colnames(DGS10_monthly) <- "DGS10"
+colnames(FEDFUNDS) <- "FEDFUNDS"
+colnames(CPIAUCSL) <- "CPI"
+colnames(DEXUSEU_monthly) <- "DEXUSEU"
+
+# Merge theo Year-Month
+data_monthly <- merge(
+  NVDA_return,
+  SP500_return,
+  DGS10_monthly,
+  FEDFUNDS,
+  CPIAUCSL,
+  DEXUSEU_monthly
+)
+
+# Kiem tra du lieu thieu
+colSums(is.na(data_monthly))
+```
+
+```{r}
+data_monthly[!complete.cases(data_monthly), ]
+```
+
+```{r}
+# Loai bo cac dong khong day du
+data_monthly <- na.omit(data_monthly)
+data_monthly[!complete.cases(data_monthly), ]
+```
+
+### Chia train/test
+
+```{r}
+# Số quan sát
+n <- nrow(data_monthly)
+
+# Tỷ lệ Train
+train_size <- floor(0.8 * n)
+
+# Chia Train và Test
+train <- data_monthly[1:train_size, ]
+test  <- data_monthly[(train_size + 1):n, ]
+
+# Kiểm tra
+dim(train)
+dim(test)
+```
+
+```{r}
+NVDA_return <- train$NVDA_return
+SP500_return <- train$SP500_return
+DGS10_monthly <- train$DGS10_monthly
+FEDFUNDS <- train$FEDFUNDS
+CPIAUCSL <- train$CPIAUCSL
+DEXUSEU_monthly <- train$DEXUSEU_monthly
+```
+
+# Thống kê mô tả
+
+```{r}
+# Xem thong tin du lieu
+summary(data_monthly)
+```
+
+```{r}
+# Kiểm tra tương quan
+cor(train, use = "complete.obs")
+```
+
+```{r}
+# Ve do thi gia NVIDIA
+plot(nvda_price,
+     main = "NVIDIA Adjusted Closing Price",
+     ylab = "Price (USD)",
+     xlab = "Date")
+```
+
+```{r}
+for (i in colnames(data_monthly)) {
+
+  x <- data_monthly[, i]
+
+  p <- plot(
+    x,
+    main = i,
+    ylab = i,
+    xlab = "Date",
+    col = "blue"
+  )
+
+  print(p)
+}
+```
+
+```{r}
+for (i in colnames(data_monthly)) {
+
+  x <- data_monthly[, i]
+
+  dx <- diff(x)
+  dx <- na.omit(dx)
+
+  p <- plot(dx,
+       main = paste("First Difference of", i),
+       ylab = paste("Diff", i),
+       xlab = "Date",
+       col = "blue")
+  
+  print(p)
+}
+```
+
+## ACF + PACF
+
+### Chuỗi gốc
+```{r}
+for (i in colnames(data_monthly)) {
+
+  x <- data_monthly[, i]
+
+  # ACF
+  acf(x,
+      main = paste("ACF of", i),
+      lag.max = 30)
+
+  # PACF
+  pacf(x,
+       main = paste("PACF of", i),
+       lag.max = 30)
+}
+```
+
+### Chuỗi sai phân bậc 1
+
+```{r}
+# ACF & PACF of First Differences
+for (i in colnames(data_monthly)) {
+
+  x <- data_monthly[, i]
+
+  # First difference
+  dx <- diff(x)
+  dx <- na.omit(dx)
+
+  # ACF
+  acf(dx,
+      main = paste("ACF of First Difference -", i),
+      lag.max = 30)
+
+  # PACF
+  pacf(dx,
+       main = paste("PACF of First Difference -", i),
+       lag.max = 30)
+}
+```
+
+# Mô hình đơn chuỗi
+
+## ADF test
+
+### ADF test cho toàn bộ các chuỗi
+
+```{r}
+for (i in colnames(data_monthly)) {
+
+  x <- data_monthly[, i]
+
+  adf_result <- adf.test(x)
+
+  cat("ADF Test:", i, "\n")
+  print(adf_result)
+}
+```
+### ADF test cho sai phân bậc 1 của toàn bộ chuỗi
+
+```{r}
+for (i in colnames(data_monthly)) {
+
+  x <- data_monthly[, i]
+  dx <- diff(x)
+  dx <- na.omit(dx)
+
+
+  adf_result <- adf.test(dx)
+
+  cat("ADF Test - First Difference:", i, "\n")
+  print(adf_result)
+}
+```
+
+### Kiểm định đồng liên kết
+
+```{r}
+
+library(tseries)
+
+# 1. Ước lượng quan hệ dài hạn
+fit_longrun <- lm(nvda_price ~ market_price)
+
+# 2. Lấy phần dư
+resid_longrun <- residuals(fit_longrun)
+
+# 3. Kiểm định ADF cho phần dư
+adf_cointegration <- adf.test(resid_longrun)
+
+# Hiển thị kết quả
+summary(fit_longrun)
+print(adf_cointegration)
+```
+```{r}
+library(urca)
+
+eg_test <- ca.po(
+  cbind(nvda_price, market_price),
+  demean = "constant",
+  lag = "short",
+  type = "Pz"
+)
+
+summary(eg_test)
+```
+
+## ARIMA
+
+```{r}
+# Auto ARIMA cho lợi suất NVIDIA
+model_autoarima <- auto.arima(
+  NVDA_return,
+  seasonal = FALSE,
+  stepwise = FALSE,
+  approximation = FALSE
+)
+
+# Hiển thị kết quả mô hình
+summary(model_autoarima)
+```
+### Chuẩn đoán mô hình Auto ARIMA
+
+```{r}
+# Ljung-Box test
+checkresiduals(model_autoarima)
+```
+
+```{r}
+# Kiểm định Jarque-Bera
+residual_autoarima <- residuals(model_autoarima)
+jarque.bera.test(residual_autoarima)
+```
+
+### Kiểm định hiệu ứng ARCH của phần dư Auto ARIMA
+
+```{r}
+# Kiểm định hiệu ứng ARCH của phần dư
+
+arch_results <- data.frame(
+  Lag = 1:12,
+  LM_Statistic = NA,
+  P_Value = NA
+)
+
+for (i in 1:12) {
+  test_arch <- ArchTest(residual_autoarima, lags = i)
+
+  arch_results$LM_Statistic[i] <- test_arch$statistic
+  arch_results$P_Value[i] <- test_arch$p.value
+}
+
+print(arch_results)
+```
+
+# Mô hình đa chuỗi
+
+### ARIMAX
+
+```{r}
+colnames(train)
+```
+
+```{r}
+# Biến ngoại sinh
+x_train <- train[, c(
+  "SP500_return",
+  "DGS10",
+  "FEDFUNDS",
+  "CPI",
+  "DEXUSEU"
+)]
+
+# Chuyển sang matrix
+x_train <- as.matrix(x_train)
+
+# Chạy ARIMAX
+model_arimax1 <- auto.arima(
+  NVDA_return,
+  xreg = x_train,
+  seasonal = FALSE,
+  stepwise = FALSE,
+  approximation = FALSE
+)
+
+# Kết quả
+summary(model_arimax1)
+```
+```{r}
+# Biến ngoại sinh
+x_train <- train[, c(
+  "SP500_return",
+  "DGS10",
+  "FEDFUNDS",
+  "CPI"
+)]
+
+# Chuyển sang matrix
+x_train <- as.matrix(x_train)
+
+# Chạy ARIMAX
+model_arimax2 <- auto.arima(
+  NVDA_return,
+  xreg = x_train,
+  seasonal = FALSE,
+  stepwise = FALSE,
+  approximation = FALSE
+)
+
+# Kết quả
+summary(model_arimax2)
+```
+
+```{r}
+# Biến ngoại sinh
+x_train <- train[, c(
+  "SP500_return",
+  "DGS10",
+  "FEDFUNDS"
+)]
+
+# Chuyển sang matrix
+x_train <- as.matrix(x_train)
+
+# Chạy ARIMAX
+model_arimax3 <- auto.arima(
+  NVDA_return,
+  xreg = x_train,
+  seasonal = FALSE,
+  stepwise = FALSE,
+  approximation = FALSE
+)
+
+# Kết quả
+summary(model_arimax3)
+```
+
+```{r}
+# Biến ngoại sinh
+x_train <- train[, c(
+  "SP500_return",
+  "FEDFUNDS"
+)]
+
+# Chuyển sang matrix
+x_train <- as.matrix(x_train)
+
+# Chạy ARIMAX
+model_arimax4 <- auto.arima(
+  NVDA_return,
+  xreg = x_train,
+  seasonal = FALSE,
+  stepwise = FALSE,
+  approximation = FALSE
+)
+
+# Kết quả
+summary(model_arimax4)
+```
+
+### Chuẩn đoán mô hình ARIMAX
+
+```{r}
+# Ljung-Box test
+checkresiduals(model_arimax3)
+```
+
+```{r}
+# Kiểm định Jarque-Bera
+residual_arimax3 <- residuals(model_arimax3)
+jarque.bera.test(residual_arimax3)
+```
+
+### Kiểm định hiệu ứng ARCH của phần dư ARIMAX
+
+```{r}
+# Kiểm định hiệu ứng ARCH của phần dư
+
+arch_results <- data.frame(
+  Lag = 1:12,
+  LM_Statistic = NA,
+  P_Value = NA
+)
+
+for (i in 1:12) {
+  test_arch <- ArchTest(residual_arimax3, lags = i)
+
+  arch_results$LM_Statistic[i] <- test_arch$statistic
+  arch_results$P_Value[i] <- test_arch$p.value
+}
+
+print(arch_results)
+```
+
+### VAR
+
+```{r}
+train_VAR <- data.frame(
+  NVDA_return = train$NVDA_return,
+  SP500_return = train$SP500_return,
+  D_DGS10 = diff(train$DGS10)
+)
+
+# Loại bỏ NA do sai phân
+train_VAR <- na.omit(train_VAR)
+
+colnames(train_VAR) <- c(
+  "NVDA_return",
+  "SP500_return",
+  "D_DGS10"
+)
+```
+
+```{r}
+# Chọn độ trễ tối ưu
+
+lag_selection <- VARselect(
+  train_VAR,
+  lag.max = 12,
+  type = "const"
+)
+lag_selection
+```
+
+```{r}
+VAR1 <- VAR(
+  train_VAR,
+  p = 1,
+  type = "const"
+)
+summary(VAR1)
+```
+
+```{r}
+VAR2 <- VAR(
+  train_VAR,
+  p = 2,
+)
+summary(VAR2)
+```
+
+```{r}
+AIC(VAR1, VAR2)
+
+BIC(VAR1, VAR2)
+```
+
+#### Kiểm định Stability
+
+```{r}
+eigen1 <- as.complex(roots(VAR1, modulus =FALSE))
+eigen1
+```
+
+```{r}
+# Vẽ giá trị riêng trên mặt phẳng phức
+plot(eigen1,
+xlim = c(-1.1, 1.1),
+ylim = c(-1.1, 1.1),
+asp = 1, pch = 19, col = "blue",
+main = "Giá trị riêng và vòng tròn đơn vị",
+xlab = "Phần thực",
+ylab = "Phần ảo")
+
+# Vẽ vòng tròn đơn vị
+theta <- seq(0, 2 * pi, length.out = 500)
+lines(cos(theta), sin(theta),
+col = "red", lwd = 2, lty = 2)
+abline(h = 0, v = 0, col = "gray", lty = 3)
+```
+
+```{r}
+eigen2 <- roots(VAR2, modulus =FALSE)
+eigen2
+```
+
+```{r}
+# Vẽ giá trị riêng trên mặt phẳng phức
+plot(eigen2,
+xlim = c(-1.1, 1.1),
+ylim = c(-1.1, 1.1),
+asp = 1, pch = 19, col = "blue",
+main = "Giá trị riêng và vòng tròn đơn vị",
+xlab = "Phần thực",
+ylab = "Phần ảo")
+
+# Vẽ vòng tròn đơn vị
+theta <- seq(0, 2 * pi, length.out = 500)
+lines(cos(theta), sin(theta),
+col = "red", lwd = 2, lty = 2)
+abline(h = 0, v = 0, col = "gray", lty = 3)
+```
+
+#### Kiểm định Serial Correlation
+
+```{r}
+serial.test(
+  VAR2,
+  lags.pt = 12,
+  type = "PT.asymptotic"
+)
+```
+
+#### Chuẩn đoán mô hình VAR(2)3
+
+```{r}
+# Lấy residual từ VAR2
+res_VAR2 <- residuals(VAR2)
+```
+
+```{r}
+# Kiểm định Ljung-Box cho từng phương trình
+apply(res_VAR2, 2, function(x) {
+  Box.test(x, lag = 12, type = "Ljung-Box")
+})
+```
+
+```{r}
+# ARCH test cho VAR2
+arch.test(
+  VAR2,
+  lags.multi = 12,
+  multivariate.only = TRUE
+)
+```
+
+```{r}
+# ARCH test cho từng phương trình
+apply(res_VAR2, 2, function(x) {
+  ArchTest(x, lags = 12)
+})
+```
+
+#### Kiểm định Granger causality
+
+```{r}
+variables <- c("NVDA_return", "SP500_return", "D_DGS10")
+
+for (i in variables) {
+  print(causality(
+    VAR2,
+    cause = i
+  ))
+}
+```
+
+#### Impulse Response Function (IRF)
+
+```{r}
+variables <- colnames(VAR2$y)
+
+irf_results <- list()
+
+for (i in variables) {
+
+  irf_result <- irf(
+    VAR2,
+    impulse = i,
+    response = "NVDA_return",
+    n.ahead = 12,
+    boot = TRUE,
+    runs = 1000
+  )
+
+  irf_results[[i]] <- irf_result
+
+  plot(irf_result)
+}
+```
+
+#### Forecast Error Variance Decomposition (FEVD)
+
+```{r}
+fevd_VAR2 <- fevd(
+  VAR2,
+  n.ahead = 12
+)
+
+plot(fevd_VAR2)
+```
+
+```{r}
+fevd_VAR2
+```
+
+# Dự báo
+
+```{r}
+AIC(model_autoarima, model_arimax3, VAR1, VAR2)
+BIC(model_autoarima, model_arimax3, VAR1, VAR2)
+```
+
+```{r}
+# Forecast horizon theo lịch tháng, không lấy số dòng test
+forecast_dates <- seq(
+  from = max(index(train)) + 1/12,
+  to = max(index(test)),
+  by = 1/12
+)
+
+h <- length(forecast_dates)
+
+# Forecast
+forecast_VAR2 <- predict(VAR2, n.ahead = h, ci = 0.95)
+
+forecast_NVDA <- forecast_VAR2$fcst$NVDA_return
+
+# Tạo forecast dataframe có date
+forecast_df <- data.frame(
+  Date = forecast_dates,
+  Forecast = forecast_NVDA[, "fcst"],
+  Lower_95 = forecast_NVDA[, "lower"],
+  Upper_95 = forecast_NVDA[, "upper"]
+)
+
+# Tạo actual dataframe
+actual_df <- data.frame(
+  Date = index(test),
+  Actual = as.numeric(test[, "NVDA_return"])
+)
+
+# Ghép theo tháng
+result_VAR2 <- merge(
+  forecast_df,
+  actual_df,
+  by = "Date",
+  all = FALSE
+)
+
+result_VAR2
+```
+
+```{r}
+ggplot(result_VAR2, aes(x = Date)) +
+  geom_line(aes(y = Actual, color = "Actual"), linewidth = 0.8) +
+  geom_line(aes(y = Forecast, color = "Forecast"), linewidth = 0.8) +
+  geom_ribbon(
+    aes(ymin = Lower_95, ymax = Upper_95),
+    fill = "blue",
+    alpha = 0.15
+  ) +
+  scale_color_manual(
+    values = c(
+      "Actual" = "black",
+      "Forecast" = "blue"
+    )
+  ) +
+  labs(
+    title = "Actual vs Forecast - VAR2 (NVDA)",
+    x = "Date",
+    y = "NVDA Return",
+    color = ""
+  ) +
+  theme_minimal()
+```
+
+```{r}
+# RMSE
+RMSE_VAR2 <- sqrt(mean(
+  (result_VAR2$Actual - result_VAR2$Forecast)^2,
+  na.rm = TRUE
+))
+
+# MAE
+MAE_VAR2 <- mean(
+  abs(result_VAR2$Actual - result_VAR2$Forecast),
+  na.rm = TRUE
+)
+
+# R-squared OOS so với zero forecast
+R2_VAR2 <- 1 - sum(
+  (result_VAR2$Actual - result_VAR2$Forecast)^2,
+  na.rm = TRUE
+) / sum(
+  result_VAR2$Actual^2,
+  na.rm = TRUE
+)
+
+RMSE_VAR2
+MAE_VAR2
+R2_VAR2
+```
+
+
